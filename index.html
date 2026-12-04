@@ -23,14 +23,20 @@
     grid-auto-rows: 1fr;
   }
   .tile { position: relative; background: #111; overflow: hidden; cursor: pointer; }
-  .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  /* Two video layers per tile: the live one, and a replacement stream warming up underneath. */
+  .tile video {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; background: #000; display: block;
+  }
+  .tile video.pending { opacity: 0; }
   .tile .label {
     position: absolute; left: 10px; bottom: 8px; padding: 3px 10px; border-radius: 6px;
     background: rgba(0,0,0,.55); font-size: 15px; font-weight: 500; pointer-events: none;
   }
   .tile .status {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    text-align: center; padding: 16px; color: #aaa; font-size: 15px; pointer-events: none;
+    text-align: center; padding: 16px; color: #ddd; font-size: 15px; pointer-events: none;
+    text-shadow: 0 1px 3px #000, 0 0 8px #000;
   }
   .tile .status:empty { display: none; }
   .tile.live .status { display: none; }
@@ -139,7 +145,10 @@ const TOKEN_URL  = 'https://oauth2.googleapis.com/token';
 const CMD        = 'sdm.devices.commands.CameraLiveStream.';
 const FULL_TIMEOUT_MS   = 3 * 60 * 1000;  // full-screen view returns to grid after this much idle time
 const START_STAGGER_MS  = 1500;           // delay between starting each camera, avoids API rate limits
-const STALL_MS          = 20 * 1000;      // restart a stream whose video hasn't advanced in this long
+const STALL_MS          = 6 * 1000;       // reconnect a camera that hasn't delivered a video frame in this long
+const HEALTH_CHECK_MS   = 2 * 1000;       // how often each camera's frame counter is checked
+const RENEW_BEFORE_MS   = 45 * 1000;      // start the replacement stream this long before the current one expires
+const FIRST_FRAME_MS    = 20 * 1000;      // give up on a new stream that shows no picture within this long
 const DAILY_RELOAD_HOUR = 4;              // reload the page once a day (4 AM) to keep things fresh
 
 const params      = new URLSearchParams(location.search);
@@ -285,24 +294,155 @@ async function listCameras() {
     .sort((a, b) => (b.isDoorbell - a.isDoorbell) || a.label.localeCompare(b.label));
 }
 
+// ------------------------------------------------------------------ camera stream session
+// One WebRTC stream from one camera, shown in its own <video>. A tile swaps sessions seamlessly:
+// a new one is opened underneath, and only shown once its first frames have actually been decoded.
+let demoSessionCount = 0;
+
+class StreamSession {
+  constructor(cam) {
+    this.cam = cam;
+    this.pc = null;
+    this.id = '';
+    this.expiresAt = 0;
+    this.closed = false;
+    this.dead = false;            // set when the connection has failed for good
+    this.lastFrames = -1;
+    this.lastFrameAt = Date.now();
+    this.video = document.createElement('video');
+    this.video.playsInline = true;
+    this.video.autoplay = true;
+    this.video.muted = true;
+    this.video.className = 'pending';
+  }
+
+  // Opens the stream; resolves once real video frames are being decoded.
+  async open() {
+    if (DEMO) return this.openDemo();
+
+    const pc = this.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    // Google requires the offer's media sections in this order: audio, video, data channel.
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.createDataChannel('dataSendChannel');
+
+    const stream = new MediaStream();
+    this.video.srcObject = stream;
+    pc.ontrack = e => { stream.addTrack(e.track); this.video.play().catch(() => {}); };
+    // 'disconnected' is often a brief Wi-Fi blip that recovers by itself, so it is left to the
+    // frame-based health check. Only a hard failure ends the session immediately.
+    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.dead = true; };
+
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitForIce(pc, 2000);
+    if (this.closed) throw new Error('cancelled');
+
+    const res = await command(this.cam.name, 'GenerateWebRtcStream', { offerSdp: pc.localDescription.sdp });
+    const r = res.results;
+    this.id = r.mediaSessionId;
+    this.expiresAt = new Date(r.expiresAt).getTime();
+    if (this.closed) throw new Error('cancelled');
+    await pc.setRemoteDescription({ type: 'answer', sdp: r.answerSdp });
+    await this.waitForFirstFrames();
+  }
+
+  async waitForFirstFrames() {
+    const deadline = Date.now() + FIRST_FRAME_MS;
+    while (Date.now() < deadline) {
+      if (this.closed) throw new Error('cancelled');
+      if (this.dead) throw new Error('Connection failed');
+      if (await this.framesDecoded() > 0) { this.lastFrameAt = Date.now(); return; }
+      await sleep(300);
+    }
+    throw new Error('No picture from camera');
+  }
+
+  // Number of video frames decoded so far — the reliable signal that the picture is moving.
+  async framesDecoded() {
+    if (DEMO) return this.demoFrames || 0;
+    if (!this.pc) return 0;
+    let n = 0;
+    try {
+      (await this.pc.getStats()).forEach(s => {
+        if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) n = s.framesDecoded || 0;
+      });
+    } catch (e) { /* connection closing */ }
+    return n;
+  }
+
+  // True if frames are still arriving (checked periodically).
+  async isHealthy() {
+    if (this.dead) return false;
+    const n = await this.framesDecoded();
+    if (n !== this.lastFrames) { this.lastFrames = n; this.lastFrameAt = Date.now(); return true; }
+    return Date.now() - this.lastFrameAt < STALL_MS;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.id && !DEMO) command(this.cam.name, 'StopWebRtcStream', { mediaSessionId: this.id }).catch(() => {});
+    if (this.pc) this.pc.close();
+    if (this.demoStop) this.demoStop();
+    this.video.srcObject = null;
+    this.video.remove();
+  }
+
+  // Fake animated feed for trying out the app without any Google setup (?demo).
+  // Demo streams "expire" after 60 s so renewals can be watched quickly.
+  // In the console, nestWall.tiles()[0].session.demoFreeze = true simulates a camera that stops sending video.
+  async openDemo() {
+    await sleep(400 + Math.random() * 800);
+    const n = ++demoSessionCount;
+    const c = document.createElement('canvas'); c.width = 640; c.height = 360;
+    const g = c.getContext('2d');
+    const hue = (this.cam.label.length * 47) % 360;
+    let raf;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      if (this.demoFreeze) return;
+      const t = Date.now() / 1000;
+      g.fillStyle = `hsl(${hue},35%,22%)`; g.fillRect(0, 0, 640, 360);
+      g.fillStyle = `hsl(${hue},60%,55%)`;
+      g.beginPath(); g.arc(320 + Math.sin(t) * 220, 180 + Math.cos(t * 1.3) * 110, 30, 0, 7); g.fill();
+      g.fillStyle = '#fff'; g.font = '22px sans-serif';
+      g.fillText(this.cam.label + '  ' + new Date().toLocaleTimeString() + '  stream #' + n, 20, 40);
+      this.demoFrames = (this.demoFrames || 0) + 1;
+    };
+    draw();
+    this.video.srcObject = c.captureStream(15);
+    this.demoStop = () => cancelAnimationFrame(raf);
+    this.id = 'demo-' + n;
+    this.expiresAt = Date.now() + 60_000;
+    await this.waitForFirstFrames();
+  }
+}
+
+function waitForIce(pc, maxMs) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', check); resolve(); };
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(done, maxMs);
+  });
+}
+
 // ------------------------------------------------------------------ camera tile
 class CameraTile {
   constructor(cam) {
     this.cam = cam;
-    this.pc = null;
-    this.sessionId = '';
-    this.timers = new Set();
+    this.session = null;      // the stream currently on screen
+    this.pending = null;      // a replacement stream being opened
+    this.timer = 0;           // next renewal or retry
     this.failures = 0;
-    this.lastTime = -1;
-    this.lastProgress = Date.now();
     this.running = false;
+    this.muted = true;
 
     const el = this.el = document.createElement('div');
     el.className = 'tile';
-    el.innerHTML = '<video playsinline autoplay muted></video><div class="dot"></div>' +
-                   '<div class="status"></div><div class="label"></div>' +
+    el.innerHTML = '<div class="dot"></div><div class="status"></div><div class="label"></div>' +
                    '<button class="back">‹ All cameras</button><button class="audio" title="Sound">🔇</button>';
-    this.video = el.querySelector('video');
     this.statusEl = el.querySelector('.status');
     el.querySelector('.label').textContent = cam.label;
 
@@ -320,156 +460,92 @@ class CameraTile {
 
   setLive(live) {
     this.el.classList.toggle('live', live);
-    if (live) { this.failures = 0; this.setStatus(''); }
+    if (live) this.setStatus('');
   }
 
-  toggleAudio(force) {
-    this.video.muted = force !== undefined ? force : !this.video.muted;
-    this.el.querySelector('.audio').textContent = this.video.muted ? '🔇' : '🔊';
-    if (!this.video.muted) this.video.play().catch(() => {});
+  toggleAudio(forceMuted) {
+    this.muted = forceMuted !== undefined ? forceMuted : !this.muted;
+    this.el.querySelector('.audio').textContent = this.muted ? '🔇' : '🔊';
+    if (this.session) {
+      this.session.video.muted = this.muted;
+      if (!this.muted) this.session.video.play().catch(() => {});
+    }
   }
 
-  later(fn, ms) {
-    const t = setTimeout(() => { this.timers.delete(t); fn(); }, ms);
-    this.timers.add(t);
-  }
-
-  async start() {
+  start() {
+    if (this.running) return;
     this.running = true;
-    this.teardown();
     if (!this.cam.webrtc) {
       this.setStatus('This camera only offers RTSP streams, which a browser cannot play.', true);
       return;
     }
     this.setStatus('Connecting…');
+    this.connect();
+  }
+
+  // Opens a new stream and swaps it in once it shows a picture. Used for the first connection,
+  // for routine renewal before expiry, and for recovery after a freeze.
+  async connect() {
+    if (!this.running || this.pending) return;
+    clearTimeout(this.timer);
+    const s = this.pending = new StreamSession(this.cam);
+    this.el.insertBefore(s.video, this.el.firstChild);
     try {
-      if (DEMO) { await this.startDemo(); return; }
-
-      const pc = this.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-      // Google requires the offer's media sections in this order: audio, video, data channel.
-      pc.addTransceiver('audio', { direction: 'recvonly' });
-      pc.addTransceiver('video', { direction: 'recvonly' });
-      pc.createDataChannel('dataSendChannel');
-
-      const stream = new MediaStream();
-      this.video.srcObject = stream;
-      pc.ontrack = e => { stream.addTrack(e.track); this.video.play().catch(() => {}); };
-      pc.onconnectionstatechange = () => {
-        if (pc !== this.pc) return;
-        const s = pc.connectionState;
-        if (s === 'connected') this.setLive(true);
-        else if (s === 'failed' || s === 'disconnected' || s === 'closed') {
-          this.setLive(false);
-          this.retry('Connection lost');
-        }
-      };
-
-      await pc.setLocalDescription(await pc.createOffer());
-      await this.waitForIce(pc, 2000);
-
-      const res = await command(this.cam.name, 'GenerateWebRtcStream', { offerSdp: pc.localDescription.sdp });
-      if (pc !== this.pc) return;   // torn down while waiting
-      const r = res.results;
-      await pc.setRemoteDescription({ type: 'answer', sdp: r.answerSdp });
-      this.sessionId = r.mediaSessionId;
-      this.scheduleExtend(r.expiresAt);
-      this.lastProgress = Date.now();
+      await s.open();
+      if (!this.running || this.pending !== s) { s.close(); return; }
+      const old = this.session;
+      this.session = s;
+      this.pending = null;
+      s.video.muted = this.muted;
+      s.video.classList.remove('pending');
+      if (old) old.close();             // removes the old <video>, leaving the new one on screen
+      this.failures = 0;
+      this.setLive(true);
+      const renewIn = Math.max(30_000, s.expiresAt - Date.now() - RENEW_BEFORE_MS);
+      this.timer = setTimeout(() => this.connect(), renewIn);
     } catch (e) {
+      s.close();
+      if (this.pending === s) this.pending = null;
+      if (!this.running || e.message === 'cancelled') return;
       if (e instanceof AuthError) { authFailed(e); return; }
-      console.error(this.cam.label, e);
-      this.retry(e.message);
+      console.warn(this.cam.label, 'stream failed:', e.message);
+      this.failures++;
+      const delay = Math.min(60_000, 2000 * 2 ** Math.min(this.failures - 1, 5)); // 2s, 4s, ... 60s
+      if (!this.session || this.session.stale) {
+        this.setLive(false);
+        this.setStatus(e.message + ' — retrying in ' + Math.round(delay / 1000) + 's', this.failures > 2);
+      }
+      this.timer = setTimeout(() => this.connect(), delay);
     }
   }
 
-  waitForIce(pc, maxMs) {
-    if (pc.iceGatheringState === 'complete') return Promise.resolve();
-    return new Promise(resolve => {
-      const done = () => { pc.removeEventListener('icegatheringstatechange', check); resolve(); };
-      const check = () => { if (pc.iceGatheringState === 'complete') done(); };
-      pc.addEventListener('icegatheringstatechange', check);
-      setTimeout(done, maxMs);
-    });
-  }
-
-  // Nest streams expire after ~5 minutes; extend them shortly before that.
-  scheduleExtend(expiresAt) {
-    const ms = Math.max(10_000, new Date(expiresAt).getTime() - Date.now() - 60_000);
-    this.later(() => this.extend(), ms);
-  }
-
-  async extend() {
-    if (!this.running || !this.sessionId) return;
+  // Called every couple of seconds: if the picture has stopped, open a replacement stream.
+  // The frozen stream stays on screen (last frame + "Reconnecting…") until the new one is ready.
+  async checkHealth() {
+    const s = this.session;
+    if (!this.running || !s || s.stale || this.checking) return;
+    this.checking = true;
     try {
-      const res = await command(this.cam.name, 'ExtendWebRtcStream', { mediaSessionId: this.sessionId });
-      this.sessionId = res.results.mediaSessionId || this.sessionId;
-      this.scheduleExtend(res.results.expiresAt);
-    } catch (e) {
-      if (e instanceof AuthError) { authFailed(e); return; }
-      console.warn(this.cam.label, 'extend failed, restarting', e);
-      this.start();
-    }
-  }
-
-  retry(reason) {
-    if (!this.running) return;
-    this.teardown();
-    this.failures++;
-    const delay = Math.min(60_000, 2000 * 2 ** Math.min(this.failures - 1, 5)); // 2s, 4s, ... 60s
-    this.setStatus(reason + ' — retrying in ' + Math.round(delay / 1000) + 's', this.failures > 2);
-    this.later(() => this.start(), delay);
-  }
-
-  // Called every few seconds; restarts a stream whose picture has frozen.
-  checkStall() {
-    if (!this.running || !this.el.classList.contains('live')) return;
-    const t = this.video.currentTime;
-    if (t !== this.lastTime) { this.lastTime = t; this.lastProgress = Date.now(); return; }
-    if (Date.now() - this.lastProgress > STALL_MS) {
-      console.warn(this.cam.label, 'video stalled, restarting');
+      if (await s.isHealthy() || s !== this.session) return;
+      console.warn(this.cam.label, 'no video frames for', STALL_MS / 1000, 's — reconnecting');
+      s.stale = true;
       this.setLive(false);
-      this.start();
+      this.setStatus('Reconnecting…');
+      if (this.pending) return;           // a replacement is already on its way
+      this.failures = 0;
+      this.connect();
+    } finally {
+      this.checking = false;
     }
-  }
-
-  teardown() {
-    this.timers.forEach(clearTimeout); this.timers.clear();
-    if (this.sessionId && !DEMO) {
-      command(this.cam.name, 'StopWebRtcStream', { mediaSessionId: this.sessionId }).catch(() => {});
-    }
-    this.sessionId = '';
-    if (this.pc) { const pc = this.pc; this.pc = null; pc.close(); }
-    if (this.demoStop) { this.demoStop(); this.demoStop = null; }
-    this.video.srcObject = null;
-    this.lastTime = -1;
-    this.el.classList.remove('live');
   }
 
   stop() {
     this.running = false;
-    this.teardown();
+    clearTimeout(this.timer);
+    if (this.pending) { this.pending.close(); this.pending = null; }
+    if (this.session) { this.session.close(); this.session = null; }
+    this.setLive(false);
     this.setStatus('Paused');
-  }
-
-  // Fake animated feed for trying out the layout without any Google setup (?demo).
-  async startDemo() {
-    await sleep(400 + Math.random() * 800);
-    const c = document.createElement('canvas'); c.width = 640; c.height = 360;
-    const g = c.getContext('2d');
-    const hue = (this.cam.label.length * 47) % 360;
-    let raf;
-    const draw = () => {
-      const t = Date.now() / 1000;
-      g.fillStyle = `hsl(${hue},35%,22%)`; g.fillRect(0, 0, 640, 360);
-      g.fillStyle = `hsl(${hue},60%,55%)`;
-      g.beginPath(); g.arc(320 + Math.sin(t) * 220, 180 + Math.cos(t * 1.3) * 110, 30, 0, 7); g.fill();
-      g.fillStyle = '#fff'; g.font = '22px sans-serif';
-      g.fillText(this.cam.label + '  ' + new Date().toLocaleTimeString(), 20, 40);
-      raf = requestAnimationFrame(draw);
-    };
-    draw();
-    this.video.srcObject = c.captureStream(15);
-    this.demoStop = () => cancelAnimationFrame(raf);
-    this.setLive(true);
   }
 }
 
@@ -531,7 +607,8 @@ async function startWall() {
 function pauseAll()  { tiles.forEach(t => t.stop()); }
 async function resumeAll() { for (const t of tiles) { if (!t.running) { t.start(); await sleep(START_STAGGER_MS); } } }
 
-setInterval(() => tiles.forEach(t => t.checkStall()), 5000);
+setInterval(() => tiles.forEach(t => t.checkHealth()), HEALTH_CHECK_MS);
+window.nestWall = { tiles: () => tiles };   // handy for debugging from the browser console
 
 // Stop streaming while the screen is off / app is in the background; resume when visible.
 document.addEventListener('visibilitychange', () => {
