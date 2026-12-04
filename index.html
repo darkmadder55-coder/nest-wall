@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Nest Wall</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #000; color: #eee;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden; user-select: none; -webkit-tap-highlight-color: transparent;
+  }
+
+  /* ---------- camera grid ---------- */
+  #grid {
+    position: fixed; inset: 0; display: grid; gap: 4px; background: #000;
+    grid-template-columns: repeat(var(--cols, 2), 1fr);
+    grid-auto-rows: 1fr;
+  }
+  .tile { position: relative; background: #111; overflow: hidden; cursor: pointer; }
+  .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  .tile .label {
+    position: absolute; left: 10px; bottom: 8px; padding: 3px 10px; border-radius: 6px;
+    background: rgba(0,0,0,.55); font-size: 15px; font-weight: 500; pointer-events: none;
+  }
+  .tile .status {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 16px; color: #aaa; font-size: 15px; pointer-events: none;
+  }
+  .tile .status:empty { display: none; }
+  .tile.live .status { display: none; }
+  .tile .dot {
+    position: absolute; right: 10px; top: 10px; width: 10px; height: 10px; border-radius: 50%;
+    background: #666; pointer-events: none;
+  }
+  .tile.live .dot { background: #2ecc71; }
+  .tile.error .dot { background: #e74c3c; }
+
+  /* full-screen state: the same tile/video is enlarged, no new stream needed */
+  .tile.full { position: fixed; inset: 0; z-index: 10; }
+  .tile.full .label { font-size: 20px; bottom: 16px; left: 16px; }
+  .tile .audio {
+    display: none; position: absolute; right: 16px; bottom: 16px; width: 52px; height: 52px;
+    border: 0; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 24px;
+  }
+  .tile.full .audio { display: block; }
+  .tile .back {
+    display: none; position: absolute; left: 16px; top: 16px; height: 44px; padding: 0 16px;
+    border: 0; border-radius: 22px; background: rgba(0,0,0,.55); color: #fff; font-size: 16px;
+  }
+  .tile.full .back { display: block; }
+
+  #gear {
+    position: fixed; right: 8px; bottom: 8px; z-index: 5; width: 40px; height: 40px;
+    border: 0; border-radius: 50%; background: rgba(0,0,0,.4); color: #fff; font-size: 20px; opacity: .35;
+  }
+  #toast {
+    position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 30;
+    background: rgba(30,30,30,.92); padding: 10px 18px; border-radius: 8px; font-size: 15px;
+    max-width: 90vw; display: none;
+  }
+
+  /* ---------- setup screen ---------- */
+  #setup {
+    position: fixed; inset: 0; z-index: 20; background: #121212; overflow-y: auto; user-select: text;
+  }
+  #setup .inner { max-width: 620px; margin: 0 auto; padding: 32px 20px 60px; }
+  #setup h1 { margin: 0 0 6px; font-size: 26px; }
+  #setup p { color: #bbb; line-height: 1.5; }
+  #setup label { display: block; margin: 18px 0 6px; font-weight: 600; }
+  #setup input {
+    width: 100%; padding: 12px; font-size: 16px; border-radius: 8px;
+    border: 1px solid #333; background: #1e1e1e; color: #eee;
+  }
+  #setup code {
+    display: block; padding: 10px 12px; background: #1e1e1e; border-radius: 8px;
+    word-break: break-all; font-size: 14px; color: #8fd;
+  }
+  #setup .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 24px; }
+  #setup button {
+    padding: 12px 20px; font-size: 16px; border-radius: 8px; border: 0; cursor: pointer;
+    background: #2d6cdf; color: #fff;
+  }
+  #setup button.secondary { background: #333; }
+  #setup .msg { margin-top: 18px; padding: 12px; border-radius: 8px; background: #3a2020; color: #fbb; }
+  #setup .msg:empty { display: none; }
+  #setup .ok { color: #8f8; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="grid"></div>
+<button id="gear" title="Settings" aria-label="Settings">⚙</button>
+<div id="toast"></div>
+
+<div id="setup" hidden>
+  <div class="inner">
+    <h1>Nest Wall setup</h1>
+    <p>Enter the details from your Google Cloud and Device Access projects, then connect your Google account.
+       They're saved only on this device.</p>
+
+    <label for="f-project">Device Access Project ID</label>
+    <input id="f-project" autocomplete="off" spellcheck="false" placeholder="e.g. 1a2b3c4d-....">
+
+    <label for="f-client">OAuth Client ID</label>
+    <input id="f-client" autocomplete="off" spellcheck="false" placeholder="....apps.googleusercontent.com">
+
+    <label for="f-secret">OAuth Client Secret</label>
+    <input id="f-secret" type="password" autocomplete="off" spellcheck="false">
+
+    <label>Redirect URI (add this exact value to your OAuth client in Google Cloud)</label>
+    <code id="redirect"></code>
+
+    <p id="auth-state"></p>
+    <div class="msg" id="setup-msg"></div>
+
+    <div class="row">
+      <button id="btn-connect">Connect Google account</button>
+      <button id="btn-done" class="secondary" hidden>Back to cameras</button>
+      <button id="btn-reset" class="secondary">Forget everything</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// ------------------------------------------------------------------ config
+const SCOPE      = 'https://www.googleapis.com/auth/sdm.service';
+const API        = 'https://smartdevicemanagement.googleapis.com/v1';
+const TOKEN_URL  = 'https://oauth2.googleapis.com/token';
+const CMD        = 'sdm.devices.commands.CameraLiveStream.';
+const FULL_TIMEOUT_MS   = 3 * 60 * 1000;  // full-screen view returns to grid after this much idle time
+const START_STAGGER_MS  = 1500;           // delay between starting each camera, avoids API rate limits
+const STALL_MS          = 20 * 1000;      // restart a stream whose video hasn't advanced in this long
+const DAILY_RELOAD_HOUR = 4;              // reload the page once a day (4 AM) to keep things fresh
+
+const params      = new URLSearchParams(location.search);
+const DEMO        = params.has('demo');
+const redirectUri = location.origin + location.pathname;
+
+const store = {
+  get: k => localStorage.getItem('nestwall.' + k) || '',
+  set: (k, v) => localStorage.setItem('nestwall.' + k, v),
+  clear: () => Object.keys(localStorage).filter(k => k.startsWith('nestwall.')).forEach(k => localStorage.removeItem(k)),
+};
+
+const $ = id => document.getElementById(id);
+const grid = $('grid');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function toast(text, ms = 4000) {
+  const t = $('toast');
+  t.textContent = text; t.style.display = 'block';
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.style.display = 'none'), ms);
+}
+
+// ------------------------------------------------------------------ auth
+class AuthError extends Error {}
+
+let accessToken = '', tokenExpiry = 0;
+
+async function getToken() {
+  if (accessToken && Date.now() < tokenExpiry - 60_000) return accessToken;
+  const body = new URLSearchParams({
+    client_id: store.get('clientId'),
+    client_secret: store.get('clientSecret'),
+    refresh_token: store.get('refreshToken'),
+    grant_type: 'refresh_token',
+  });
+  const r = await fetch(TOKEN_URL, { method: 'POST', body });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (j.error === 'invalid_grant' || j.error === 'invalid_client' || j.error === 'unauthorized_client')
+      throw new AuthError('Google sign-in is no longer valid (' + j.error + '). Please reconnect.');
+    throw new Error('Token refresh failed: ' + (j.error_description || j.error || r.status));
+  }
+  accessToken = j.access_token;
+  tokenExpiry = Date.now() + j.expires_in * 1000;
+  return accessToken;
+}
+
+async function api(path, options = {}, retry = true) {
+  const token = await getToken();
+  const r = await fetch(API + path, {
+    ...options,
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+  });
+  if (r.status === 401 && retry) { accessToken = ''; return api(path, options, false); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error((j.error && j.error.message) || ('HTTP ' + r.status));
+    err.status = r.status;
+    throw err;
+  }
+  return j;
+}
+
+const command = (device, name, params) =>
+  api('/' + device + ':executeCommand', {
+    method: 'POST',
+    body: JSON.stringify({ command: CMD + name, params }),
+  });
+
+function startAuth() {
+  const projectId = $('f-project').value.trim();
+  const clientId  = $('f-client').value.trim();
+  const secret    = $('f-secret').value.trim();
+  if (!projectId || !clientId || !secret) { showSetupMsg('Please fill in all three fields.'); return; }
+  store.set('projectId', projectId);
+  store.set('clientId', clientId);
+  store.set('clientSecret', secret);
+
+  const state = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  sessionStorage.setItem('nestwall.state', state);
+
+  const u = new URL('https://nestservices.google.com/partnerconnections/' + encodeURIComponent(projectId) + '/auth');
+  u.search = new URLSearchParams({
+    redirect_uri: redirectUri,
+    access_type: 'offline',
+    prompt: 'consent',
+    client_id: clientId,
+    response_type: 'code',
+    scope: SCOPE,
+    state,
+  });
+  location.href = u.toString();
+}
+
+// Handles the redirect back from Google (?code=...). Returns true if it handled one.
+async function finishAuthIfReturning() {
+  const code = params.get('code'), error = params.get('error');
+  if (!code && !error) return false;
+  history.replaceState(null, '', redirectUri);   // drop ?code from the address bar
+
+  if (error) throw new Error('Google returned an error: ' + error);
+  const expected = sessionStorage.getItem('nestwall.state');
+  const got = params.get('state');
+  sessionStorage.removeItem('nestwall.state');
+  if (got && expected && got !== expected) throw new Error('Sign-in response did not match this request. Please try again.');
+
+  const r = await fetch(TOKEN_URL, {
+    method: 'POST',
+    body: new URLSearchParams({
+      client_id: store.get('clientId'),
+      client_secret: store.get('clientSecret'),
+      code,
+      grant_type: 'authorization_code',
+      redirect_uri: redirectUri,
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('Could not finish sign-in: ' + (j.error_description || j.error || r.status));
+  if (!j.refresh_token) throw new Error('Google did not return a refresh token. Remove the app at myaccount.google.com/permissions and connect again.');
+  store.set('refreshToken', j.refresh_token);
+  accessToken = j.access_token;
+  tokenExpiry = Date.now() + j.expires_in * 1000;
+  return true;
+}
+
+// ------------------------------------------------------------------ devices
+async function listCameras() {
+  const j = await api('/enterprises/' + encodeURIComponent(store.get('projectId')) + '/devices');
+  return (j.devices || [])
+    .filter(d => d.traits && d.traits['sdm.devices.traits.CameraLiveStream'])
+    .map(d => {
+      const info = d.traits['sdm.devices.traits.Info'] || {};
+      const room = (d.parentRelations && d.parentRelations[0] && d.parentRelations[0].displayName) || '';
+      const protocols = d.traits['sdm.devices.traits.CameraLiveStream'].supportedProtocols || [];
+      return {
+        name: d.name,
+        label: info.customName || room || d.type.split('.').pop(),
+        webrtc: protocols.includes('WEB_RTC'),
+        isDoorbell: d.type === 'sdm.devices.types.DOORBELL',
+      };
+    })
+    .sort((a, b) => (b.isDoorbell - a.isDoorbell) || a.label.localeCompare(b.label));
+}
+
+// ------------------------------------------------------------------ camera tile
+class CameraTile {
+  constructor(cam) {
+    this.cam = cam;
+    this.pc = null;
+    this.sessionId = '';
+    this.timers = new Set();
+    this.failures = 0;
+    this.lastTime = -1;
+    this.lastProgress = Date.now();
+    this.running = false;
+
+    const el = this.el = document.createElement('div');
+    el.className = 'tile';
+    el.innerHTML = '<video playsinline autoplay muted></video><div class="dot"></div>' +
+                   '<div class="status"></div><div class="label"></div>' +
+                   '<button class="back">‹ All cameras</button><button class="audio" title="Sound">🔇</button>';
+    this.video = el.querySelector('video');
+    this.statusEl = el.querySelector('.status');
+    el.querySelector('.label').textContent = cam.label;
+
+    el.addEventListener('click', e => {
+      if (e.target.closest('.audio')) { this.toggleAudio(); return; }
+      if (e.target.closest('.back') || this.el.classList.contains('full')) { closeFull(); return; }
+      openFull(this);
+    });
+  }
+
+  setStatus(text, isError = false) {
+    this.statusEl.textContent = text;
+    this.el.classList.toggle('error', isError);
+  }
+
+  setLive(live) {
+    this.el.classList.toggle('live', live);
+    if (live) { this.failures = 0; this.setStatus(''); }
+  }
+
+  toggleAudio(force) {
+    this.video.muted = force !== undefined ? force : !this.video.muted;
+    this.el.querySelector('.audio').textContent = this.video.muted ? '🔇' : '🔊';
+    if (!this.video.muted) this.video.play().catch(() => {});
+  }
+
+  later(fn, ms) {
+    const t = setTimeout(() => { this.timers.delete(t); fn(); }, ms);
+    this.timers.add(t);
+  }
+
+  async start() {
+    this.running = true;
+    this.teardown();
+    if (!this.cam.webrtc) {
+      this.setStatus('This camera only offers RTSP streams, which a browser cannot play.', true);
+      return;
+    }
+    this.setStatus('Connecting…');
+    try {
+      if (DEMO) { await this.startDemo(); return; }
+
+      const pc = this.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      // Google requires the offer's media sections in this order: audio, video, data channel.
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.createDataChannel('dataSendChannel');
+
+      const stream = new MediaStream();
+      this.video.srcObject = stream;
+      pc.ontrack = e => { stream.addTrack(e.track); this.video.play().catch(() => {}); };
+      pc.onconnectionstatechange = () => {
+        if (pc !== this.pc) return;
+        const s = pc.connectionState;
+        if (s === 'connected') this.setLive(true);
+        else if (s === 'failed' || s === 'disconnected' || s === 'closed') {
+          this.setLive(false);
+          this.retry('Connection lost');
+        }
+      };
+
+      await pc.setLocalDescription(await pc.createOffer());
+      await this.waitForIce(pc, 2000);
+
+      const res = await command(this.cam.name, 'GenerateWebRtcStream', { offerSdp: pc.localDescription.sdp });
+      if (pc !== this.pc) return;   // torn down while waiting
+      const r = res.results;
+      await pc.setRemoteDescription({ type: 'answer', sdp: r.answerSdp });
+      this.sessionId = r.mediaSessionId;
+      this.scheduleExtend(r.expiresAt);
+      this.lastProgress = Date.now();
+    } catch (e) {
+      if (e instanceof AuthError) { authFailed(e); return; }
+      console.error(this.cam.label, e);
+      this.retry(e.message);
+    }
+  }
+
+  waitForIce(pc, maxMs) {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => { pc.removeEventListener('icegatheringstatechange', check); resolve(); };
+      const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+      pc.addEventListener('icegatheringstatechange', check);
+      setTimeout(done, maxMs);
+    });
+  }
+
+  // Nest streams expire after ~5 minutes; extend them shortly before that.
+  scheduleExtend(expiresAt) {
+    const ms = Math.max(10_000, new Date(expiresAt).getTime() - Date.now() - 60_000);
+    this.later(() => this.extend(), ms);
+  }
+
+  async extend() {
+    if (!this.running || !this.sessionId) return;
+    try {
+      const res = await command(this.cam.name, 'ExtendWebRtcStream', { mediaSessionId: this.sessionId });
+      this.sessionId = res.results.mediaSessionId || this.sessionId;
+      this.scheduleExtend(res.results.expiresAt);
+    } catch (e) {
+      if (e instanceof AuthError) { authFailed(e); return; }
+      console.warn(this.cam.label, 'extend failed, restarting', e);
+      this.start();
+    }
+  }
+
+  retry(reason) {
+    if (!this.running) return;
+    this.teardown();
+    this.failures++;
+    const delay = Math.min(60_000, 2000 * 2 ** Math.min(this.failures - 1, 5)); // 2s, 4s, ... 60s
+    this.setStatus(reason + ' — retrying in ' + Math.round(delay / 1000) + 's', this.failures > 2);
+    this.later(() => this.start(), delay);
+  }
+
+  // Called every few seconds; restarts a stream whose picture has frozen.
+  checkStall() {
+    if (!this.running || !this.el.classList.contains('live')) return;
+    const t = this.video.currentTime;
+    if (t !== this.lastTime) { this.lastTime = t; this.lastProgress = Date.now(); return; }
+    if (Date.now() - this.lastProgress > STALL_MS) {
+      console.warn(this.cam.label, 'video stalled, restarting');
+      this.setLive(false);
+      this.start();
+    }
+  }
+
+  teardown() {
+    this.timers.forEach(clearTimeout); this.timers.clear();
+    if (this.sessionId && !DEMO) {
+      command(this.cam.name, 'StopWebRtcStream', { mediaSessionId: this.sessionId }).catch(() => {});
+    }
+    this.sessionId = '';
+    if (this.pc) { const pc = this.pc; this.pc = null; pc.close(); }
+    if (this.demoStop) { this.demoStop(); this.demoStop = null; }
+    this.video.srcObject = null;
+    this.lastTime = -1;
+    this.el.classList.remove('live');
+  }
+
+  stop() {
+    this.running = false;
+    this.teardown();
+    this.setStatus('Paused');
+  }
+
+  // Fake animated feed for trying out the layout without any Google setup (?demo).
+  async startDemo() {
+    await sleep(400 + Math.random() * 800);
+    const c = document.createElement('canvas'); c.width = 640; c.height = 360;
+    const g = c.getContext('2d');
+    const hue = (this.cam.label.length * 47) % 360;
+    let raf;
+    const draw = () => {
+      const t = Date.now() / 1000;
+      g.fillStyle = `hsl(${hue},35%,22%)`; g.fillRect(0, 0, 640, 360);
+      g.fillStyle = `hsl(${hue},60%,55%)`;
+      g.beginPath(); g.arc(320 + Math.sin(t) * 220, 180 + Math.cos(t * 1.3) * 110, 30, 0, 7); g.fill();
+      g.fillStyle = '#fff'; g.font = '22px sans-serif';
+      g.fillText(this.cam.label + '  ' + new Date().toLocaleTimeString(), 20, 40);
+      raf = requestAnimationFrame(draw);
+    };
+    draw();
+    this.video.srcObject = c.captureStream(15);
+    this.demoStop = () => cancelAnimationFrame(raf);
+    this.setLive(true);
+  }
+}
+
+// ------------------------------------------------------------------ full-screen view
+let fullTile = null, fullTimer = 0;
+
+function openFull(tile) {
+  if (fullTile) closeFull(true);
+  fullTile = tile;
+  tile.el.classList.add('full');
+  history.pushState({ full: true }, '');           // so the Android back button returns to the grid
+  resetFullTimer();
+}
+
+function closeFull(fromSwitch = false) {
+  if (!fullTile) return;
+  fullTile.toggleAudio(true);                       // mute again in the grid
+  fullTile.el.classList.remove('full');
+  fullTile = null;
+  clearTimeout(fullTimer);
+  if (!fromSwitch && history.state && history.state.full) history.back();
+}
+
+function resetFullTimer() {
+  clearTimeout(fullTimer);
+  fullTimer = setTimeout(() => closeFull(), FULL_TIMEOUT_MS);
+}
+
+window.addEventListener('popstate', () => { if (fullTile) { fullTile.toggleAudio(true); fullTile.el.classList.remove('full'); fullTile = null; } });
+document.addEventListener('pointerdown', () => fullTile && resetFullTimer());
+
+// ------------------------------------------------------------------ wall
+let tiles = [];
+
+async function startWall() {
+  showSetup(false);
+  grid.innerHTML = '';
+  tiles.forEach(t => t.stop());
+
+  let cams;
+  if (DEMO) {
+    cams = ['Front Door', 'Driveway', 'Backyard', 'Side Gate'].map((label, i) =>
+      ({ name: 'demo/' + i, label, webrtc: true, isDoorbell: i === 0 }));
+  } else {
+    toast('Loading cameras…');
+    cams = await listCameras();
+    if (!cams.length) throw new Error('No cameras were shared with this app. Reconnect and make sure every camera is switched on in the Google permission screen.');
+  }
+
+  const n = cams.length;
+  grid.style.setProperty('--cols', n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4);
+  tiles = cams.map(c => new CameraTile(c));
+  tiles.forEach(t => grid.appendChild(t.el));
+  toast(n + ' camera' + (n === 1 ? '' : 's'), 2000);
+
+  for (const t of tiles) { t.start(); await sleep(START_STAGGER_MS); }
+}
+
+function pauseAll()  { tiles.forEach(t => t.stop()); }
+async function resumeAll() { for (const t of tiles) { if (!t.running) { t.start(); await sleep(START_STAGGER_MS); } } }
+
+setInterval(() => tiles.forEach(t => t.checkStall()), 5000);
+
+// Stop streaming while the screen is off / app is in the background; resume when visible.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) pauseAll();
+  else { resumeAll(); keepAwake(); }
+});
+
+// Keep the screen on (works over https or localhost; kiosk browsers also have their own setting).
+let wakeLock = null;
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.onrelease = () => (wakeLock = null); } }
+  catch (e) { /* not available; rely on the tablet's own stay-awake setting */ }
+}
+
+// Once a day, reload the page to clear out anything long-running.
+(function scheduleDailyReload() {
+  const next = new Date(); next.setHours(DAILY_RELOAD_HOUR, 0, 0, 0);
+  if (next <= new Date()) next.setDate(next.getDate() + 1);
+  setTimeout(() => location.reload(), next - new Date());
+})();
+
+// ------------------------------------------------------------------ setup screen
+function showSetupMsg(text) { $('setup-msg').textContent = text || ''; }
+
+function showSetup(show = true, msg = '') {
+  $('setup').hidden = !show;
+  if (!show) return;
+  $('f-project').value = store.get('projectId');
+  $('f-client').value = store.get('clientId');
+  $('f-secret').value = store.get('clientSecret');
+  $('redirect').textContent = redirectUri;
+  const connected = !!store.get('refreshToken');
+  $('auth-state').innerHTML = connected ? '<span class="ok">✓ Google account connected.</span>' : 'Not connected yet.';
+  $('btn-connect').textContent = connected ? 'Reconnect Google account' : 'Connect Google account';
+  $('btn-done').hidden = !connected;
+  showSetupMsg(msg);
+}
+
+function authFailed(err) {
+  pauseAll();
+  store.set('refreshToken', '');
+  showSetup(true, err.message);
+}
+
+$('btn-connect').onclick = startAuth;
+$('btn-done').onclick = () => run();
+$('btn-reset').onclick = () => {
+  if (!confirm('Remove all saved settings and the Google sign-in from this device?')) return;
+  store.clear(); pauseAll(); grid.innerHTML = ''; showSetup(true);
+};
+$('gear').onclick = () => { pauseAll(); showSetup(true); };
+
+// ------------------------------------------------------------------ boot
+async function run() {
+  try {
+    if (!DEMO) {
+      await finishAuthIfReturning();
+      if (!store.get('refreshToken')) { showSetup(true); return; }
+    }
+    keepAwake();
+    await startWall();
+  } catch (e) {
+    console.error(e);
+    if (e instanceof AuthError) authFailed(e);
+    else showSetup(true, e.message);
+  }
+}
+
+run();
+})();
+</script>
+</body>
+</html>
