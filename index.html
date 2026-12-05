@@ -149,6 +149,8 @@ const STALL_MS          = 6 * 1000;       // reconnect a camera that hasn't deli
 const HEALTH_CHECK_MS   = 2 * 1000;       // how often each camera's frame counter is checked
 const RENEW_BEFORE_MS   = 45 * 1000;      // start the replacement stream this long before the current one expires
 const FIRST_FRAME_MS    = 20 * 1000;      // give up on a new stream that shows no picture within this long
+const CMD_PER_MINUTE    = 7;              // our own cap on camera commands per minute (Google's limit is 10)
+const RATE_LIMIT_PAUSE_MS = 70 * 1000;    // after a rate-limit error, send no commands for this long
 const DAILY_RELOAD_HOUR = 4;              // reload the page once a day (4 AM) to keep things fresh
 
 const params      = new URLSearchParams(location.search);
@@ -213,11 +215,48 @@ async function api(path, options = {}, retry = true) {
   return j;
 }
 
-const command = (device, name, params) =>
-  api('/' + device + ':executeCommand', {
-    method: 'POST',
-    body: JSON.stringify({ command: CMD + name, params }),
-  });
+// Google allows 10 camera commands per minute for the whole Google account (every camera and every
+// device running this page combined). Commands are paced to stay under that, and after a rate-limit
+// error all cameras wait for the quota to refill.
+let cmdTimes = [], cooldownUntil = 0;
+const commandLog = [];   // every command's send time, for debugging from the console
+const debug = window.nestWall = { simulateRateLimit: 0, commandLog, tiles: () => tiles };
+
+function commandWaitMs() {
+  const now = Date.now();
+  cmdTimes = cmdTimes.filter(t => now - t < 60_000);
+  let wait = Math.max(0, cooldownUntil - now);
+  if (cmdTimes.length >= CMD_PER_MINUTE) wait = Math.max(wait, cmdTimes[0] + 60_000 - now);
+  return wait;
+}
+
+const isRateLimit = e => e.status === 429 || /rate.?limit|RESOURCE_EXHAUSTED|quota/i.test(e.message);
+
+// optional: skip the command (return null) rather than wait, if the budget is used up right now.
+async function command(device, name, params, optional = false) {
+  for (let w; (w = commandWaitMs()) > 0;) {
+    if (optional) return null;
+    await sleep(w + 250);
+  }
+  cmdTimes.push(Date.now());
+  commandLog.push(Date.now());
+  try {
+    if (DEMO) {   // demo: no network; nestWall.simulateRateLimit = N makes the next N commands fail
+      if (debug.simulateRateLimit > 0) {
+        debug.simulateRateLimit--;
+        const e = new Error('Rate limited for the ExecuteDeviceCommand API for user'); e.status = 429; throw e;
+      }
+      return { results: {} };
+    }
+    return await api('/' + device + ':executeCommand', {
+      method: 'POST',
+      body: JSON.stringify({ command: CMD + name, params }),
+    });
+  } catch (e) {
+    if (isRateLimit(e)) { e.rateLimited = true; cooldownUntil = Date.now() + RATE_LIMIT_PAUSE_MS; }
+    throw e;
+  }
+}
 
 function startAuth() {
   const projectId = $('f-project').value.trim();
@@ -314,6 +353,7 @@ class StreamSession {
     this.video.autoplay = true;
     this.video.muted = true;
     this.video.className = 'pending';
+    this.countPaintedFrames();
   }
 
   // Opens the stream; resolves once real video frames are being decoded.
@@ -351,37 +391,53 @@ class StreamSession {
     while (Date.now() < deadline) {
       if (this.closed) throw new Error('cancelled');
       if (this.dead) throw new Error('Connection failed');
-      if (await this.framesDecoded() > 0) { this.lastFrameAt = Date.now(); return; }
+      if ((await this.progress()).frames > 0) { this.lastFrameAt = Date.now(); return; }
       await sleep(300);
     }
     throw new Error('No picture from camera');
   }
 
-  // Number of video frames decoded so far — the reliable signal that the picture is moving.
-  async framesDecoded() {
-    if (DEMO) return this.demoFrames || 0;
-    if (!this.pc) return 0;
-    let n = 0;
-    try {
-      (await this.pc.getStats()).forEach(s => {
-        if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) n = s.framesDecoded || 0;
-      });
-    } catch (e) { /* connection closing */ }
-    return n;
+  // Counts every sign that video is arriving: frames painted by the <video> element, frames the
+  // decoder reports, and video bytes received. Several signals are combined so that one missing
+  // statistic on a particular device can't make a working stream look frozen.
+  async progress() {
+    let frames = this.painted || 0, bytes = 0;
+    if (DEMO) frames += this.demoFrames || 0;
+    if (this.pc) {
+      try {
+        (await this.pc.getStats()).forEach(s => {
+          if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
+            frames += (s.framesDecoded || 0) + (s.framesReceived || 0);
+            bytes += s.bytesReceived || 0;
+          }
+        });
+      } catch (e) { /* connection closing */ }
+    }
+    return { frames, total: frames + bytes };
   }
 
-  // True if frames are still arriving (checked periodically).
+  countPaintedFrames() {
+    const v = this.video;
+    if (!('requestVideoFrameCallback' in v)) return;
+    const tick = () => { if (this.closed) return; this.painted = (this.painted || 0) + 1; v.requestVideoFrameCallback(tick); };
+    v.requestVideoFrameCallback(tick);
+  }
+
+  // True if video is still arriving (checked periodically).
   async isHealthy() {
     if (this.dead) return false;
-    const n = await this.framesDecoded();
+    const n = (await this.progress()).total;
     if (n !== this.lastFrames) { this.lastFrames = n; this.lastFrameAt = Date.now(); return true; }
     return Date.now() - this.lastFrameAt < STALL_MS;
   }
 
-  close() {
+  // stopOnServer: tell Google to end the stream. Skipped for routine renewals (the old stream
+  // expires by itself within a minute) to save the command quota.
+  close(stopOnServer = false) {
     if (this.closed) return;
     this.closed = true;
-    if (this.id && !DEMO) command(this.cam.name, 'StopWebRtcStream', { mediaSessionId: this.id }).catch(() => {});
+    if (stopOnServer && this.id && !DEMO)
+      command(this.cam.name, 'StopWebRtcStream', { mediaSessionId: this.id }, true).catch(() => {});
     if (this.pc) this.pc.close();
     if (this.demoStop) this.demoStop();
     this.video.srcObject = null;
@@ -392,6 +448,7 @@ class StreamSession {
   // Demo streams "expire" after 60 s so renewals can be watched quickly.
   // In the console, nestWall.tiles()[0].session.demoFreeze = true simulates a camera that stops sending video.
   async openDemo() {
+    await command(this.cam.name, 'GenerateWebRtcStream', {});   // goes through the same pacing as real use
     await sleep(400 + Math.random() * 800);
     const n = ++demoSessionCount;
     const c = document.createElement('canvas'); c.width = 640; c.height = 360;
@@ -492,7 +549,7 @@ class CameraTile {
     this.el.insertBefore(s.video, this.el.firstChild);
     try {
       await s.open();
-      if (!this.running || this.pending !== s) { s.close(); return; }
+      if (!this.running || this.pending !== s) { s.close(true); return; }
       const old = this.session;
       this.session = s;
       this.pending = null;
@@ -504,16 +561,24 @@ class CameraTile {
       const renewIn = Math.max(30_000, s.expiresAt - Date.now() - RENEW_BEFORE_MS);
       this.timer = setTimeout(() => this.connect(), renewIn);
     } catch (e) {
-      s.close();
+      s.close(true);
       if (this.pending === s) this.pending = null;
       if (!this.running || e.message === 'cancelled') return;
       if (e instanceof AuthError) { authFailed(e); return; }
       console.warn(this.cam.label, 'stream failed:', e.message);
       this.failures++;
-      const delay = Math.min(60_000, 2000 * 2 ** Math.min(this.failures - 1, 5)); // 2s, 4s, ... 60s
+      let delay, message;
+      if (e.rateLimited) {
+        // Google's per-minute quota is used up: wait for it to refill (all cameras share it).
+        delay = Math.max(RATE_LIMIT_PAUSE_MS, cooldownUntil - Date.now()) + Math.random() * 5000;
+        message = 'Google is limiting requests — waiting ' + Math.round(delay / 1000) + 's';
+      } else {
+        delay = Math.min(120_000, 5000 * 2 ** Math.min(this.failures - 1, 5)); // 5s, 10s, 20s ... 2 min
+        message = e.message + ' — retrying in ' + Math.round(delay / 1000) + 's';
+      }
       if (!this.session || this.session.stale) {
         this.setLive(false);
-        this.setStatus(e.message + ' — retrying in ' + Math.round(delay / 1000) + 's', this.failures > 2);
+        this.setStatus(message, this.failures > 2);
       }
       this.timer = setTimeout(() => this.connect(), delay);
     }
@@ -542,8 +607,8 @@ class CameraTile {
   stop() {
     this.running = false;
     clearTimeout(this.timer);
-    if (this.pending) { this.pending.close(); this.pending = null; }
-    if (this.session) { this.session.close(); this.session = null; }
+    if (this.pending) { this.pending.close(true); this.pending = null; }
+    if (this.session) { this.session.close(true); this.session = null; }
     this.setLive(false);
     this.setStatus('Paused');
   }
@@ -608,7 +673,6 @@ function pauseAll()  { tiles.forEach(t => t.stop()); }
 async function resumeAll() { for (const t of tiles) { if (!t.running) { t.start(); await sleep(START_STAGGER_MS); } } }
 
 setInterval(() => tiles.forEach(t => t.checkHealth()), HEALTH_CHECK_MS);
-window.nestWall = { tiles: () => tiles };   // handy for debugging from the browser console
 
 // Stop streaming while the screen is off / app is in the background; resume when visible.
 document.addEventListener('visibilitychange', () => {
