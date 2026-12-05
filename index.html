@@ -99,6 +99,15 @@
     background: #2d6cdf; color: #fff;
   }
   #setup button.secondary { background: #333; }
+  #setup .cam-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 0; border-bottom: 1px solid #262626;
+  }
+  #setup .cam-row select {
+    padding: 8px 10px; font-size: 15px; border-radius: 8px; border: 1px solid #333;
+    background: #1e1e1e; color: #eee;
+  }
+  #setup .muted { color: #888; }
   #setup .msg { margin-top: 18px; padding: 12px; border-radius: 8px; background: #3a2020; color: #fbb; }
   #setup .msg:empty { display: none; }
   #setup .ok { color: #8f8; }
@@ -129,6 +138,12 @@
     <label>Redirect URI (add this exact value to your OAuth client in Google Cloud)</label>
     <code id="redirect"></code>
 
+    <label>Cameras</label>
+    <p style="margin:0 0 4px">
+      <b>Always on</b> streams in the grid. <b>On tap</b> shows a tile that starts streaming only when tapped
+      (and stops when you go back to the grid). <b>Hidden</b> isn't shown.</p>
+    <div id="cam-list"></div>
+
     <label class="check"><input type="checkbox" id="f-debug" style="width:auto;margin-right:8px">
       Show diagnostics on each camera (for troubleshooting)</label>
 
@@ -157,6 +172,7 @@ const START_STAGGER_MS  = 1500;           // delay between starting each camera,
 const STALL_MS          = 6 * 1000;       // reconnect a camera that hasn't delivered a video frame in this long
 const HEALTH_CHECK_MS   = 2 * 1000;       // how often each camera's frame counter is checked
 const EXTEND_BEFORE_MS  = 60 * 1000;      // extend each stream this long before it expires
+const RECONNECT_BEFORE_MS = 15 * 1000;    // for cameras that can't extend: replace the stream this long before expiry
 const FIRST_FRAME_MS    = 20 * 1000;      // give up on a new stream that shows no picture within this long
 const RETRY_BASE_MS     = 10 * 1000;      // first retry delay after a failure; doubles each time, up to 3 min
 const CMD_PER_MINUTE    = 7;              // our own cap on camera commands per minute (Google's limit is 10)
@@ -410,6 +426,8 @@ class StreamSession {
     if (DEMO) {
       await command(this.cam.name, 'ExtendWebRtcStream', {});
       if (debug.demoExtendFail > 0) { debug.demoExtendFail--; throw new Error('Extend failed (simulated)'); }
+      if (debug.demoNoExtend === this.cam.name)   // nestWall.demoNoExtend = 'demo/0' mimics a battery doorbell
+        throw new Error('Command sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream is not supported for battery');
       this.expiresAt = Date.now() + 120_000;
       return;
     }
@@ -437,11 +455,20 @@ class StreamSession {
     if (DEMO) p.decoded = this.demoFrames || 0;
     if (this.pc) {
       try {
-        (await this.pc.getStats()).forEach(s => {
+        const stats = await this.pc.getStats();
+        stats.forEach(s => {
           if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
             p.decoded += s.framesDecoded || 0;
             p.received += s.framesReceived || 0;
             p.bytes += s.bytesReceived || 0;
+            // Details for the diagnostics overlay.
+            const codec = s.codecId && stats.get(s.codecId);
+            p.codec = codec ? (codec.mimeType || '').replace('video/', '') : '?';
+            p.size = s.frameWidth ? s.frameWidth + 'x' + s.frameHeight : '?';
+            p.decoder = s.decoderImplementation || '?';
+            p.keyFrames = s.keyFramesDecoded || 0;
+            p.pli = (s.pliCount || 0) + (s.firCount || 0);
+            p.dropped = s.framesDropped || 0;
           }
         });
       } catch (e) { /* connection closing */ }
@@ -530,8 +557,9 @@ function waitForIce(pc, maxMs) {
 
 // ------------------------------------------------------------------ camera tile
 class CameraTile {
-  constructor(cam) {
+  constructor(cam, mode = 'live') {
     this.cam = cam;
+    this.onDemand = mode === 'tap';   // streams only while shown full-screen
     this.session = null;      // the live stream
     this.attempt = null;      // a stream being opened
     this.connecting = false;
@@ -605,6 +633,7 @@ class CameraTile {
       this.attempt = null;
       if (!this.running || s.closed) { s.close(); return; }
       this.session = s;
+      this.failedProgress = null;
       this.streamCount++;
       this.failures = 0;
       this.setLive(true);
@@ -612,7 +641,7 @@ class CameraTile {
     } catch (e) {
       const s = this.attempt;
       this.attempt = null;
-      if (s) s.close();                 // ends the failed stream at Google too
+      if (s) { this.failedProgress = s.lastProgress; s.close(); }   // close also ends it at Google
       if (!this.running || e.message === 'cancelled') return;
       if (e instanceof AuthError) { authFailed(e); return; }
       console.warn(this.cam.label, 'stream failed:', e.message);
@@ -636,10 +665,17 @@ class CameraTile {
   }
 
   // Nest streams expire after ~5 minutes; extend shortly before that.
+  // Battery-powered cameras (e.g. Nest Doorbell battery) don't allow extending; for those the
+  // stream is replaced shortly before it expires instead.
   scheduleExtend() {
     clearTimeout(this.timer);
     const s = this.session;
     if (!s) return;
+    if (this.cam.noExtend) {
+      const ms = Math.max(15_000, s.expiresAt - Date.now() - RECONNECT_BEFORE_MS);
+      this.timer = setTimeout(() => this.connect(), ms);
+      return;
+    }
     const ms = Math.max(15_000, s.expiresAt - Date.now() - EXTEND_BEFORE_MS);
     this.timer = setTimeout(() => this.extend(), ms);
   }
@@ -653,6 +689,13 @@ class CameraTile {
     } catch (e) {
       if (e instanceof AuthError) { authFailed(e); return; }
       if (s !== this.session) return;
+      if (/not supported/i.test(e.message)) {
+        // This camera can't extend streams: remember that and reconnect near expiry from now on.
+        console.info(this.cam.label, 'does not support extending streams; will reconnect before expiry');
+        this.cam.noExtend = true;
+        this.scheduleExtend();
+        return;
+      }
       console.warn(this.cam.label, 'extend failed:', e.message);
       this.lastError = new Date().toLocaleTimeString() + ' extend: ' + e.message;
       const wait = Math.max(0, cooldownUntil - Date.now()) + 2000;
@@ -684,13 +727,18 @@ class CameraTile {
   // Diagnostics overlay (Settings → "Show diagnostics"): what each camera's stream is doing.
   updateDiag() {
     if (!this.diagEl) return;
-    const s = this.session || this.attempt, p = (s && s.lastProgress) || {};
+    const s = this.session || this.attempt;
+    // While waiting to retry, show the numbers from the attempt that just failed.
+    const p = (s && s.lastProgress) || (!s && this.failedProgress) || {};
     const secs = ms => Math.round(ms / 1000) + 's';
     const pc = s && s.pc;
     const lines = [
       'streams opened ' + this.streamCount + (s ? '  now: ' + s.phase + '  age ' + secs(Date.now() - s.openedAt) : '  now: none'),
       s && s.expiresAt ? 'expires in ' + secs(s.expiresAt - Date.now()) : 'expires -',
-      'decoded ' + (p.decoded || 0) + '  painted ' + (p.painted || 0) + '  recv ' + (p.received || 0) + '  ' + Math.round((p.bytes || 0) / 1024) + 'KB',
+      (!s && this.failedProgress ? '(last attempt) ' : '') +
+        'decoded ' + (p.decoded || 0) + '  painted ' + (p.painted || 0) + '  recv ' + (p.received || 0) + '  ' + Math.round((p.bytes || 0) / 1024) + 'KB',
+      'codec ' + (p.codec || '-') + ' ' + (p.size || '') + '  decoder ' + (p.decoder || '-'),
+      'keyframes ' + (p.keyFrames || 0) + '  picture requests ' + (p.pli || 0) + '  dropped ' + (p.dropped || 0),
       'connection ' + (pc ? pc.connectionState + ' / ice ' + pc.iceConnectionState : '-') +
         '  last frame ' + (s && s.phase === 'live' ? secs(Date.now() - s.lastFrameAt) + ' ago' : '-'),
       'requests/min ' + commandWaitInfo() + '  failures ' + this.failures,
@@ -706,7 +754,7 @@ class CameraTile {
     if (this.session) { this.session.close(); this.session = null; }
     this.video.srcObject = null;
     this.setLive(false);
-    this.setStatus('Paused');
+    this.setStatus(this.onDemand ? TAP_TEXT : 'Paused');
   }
 }
 
@@ -717,16 +765,24 @@ function openFull(tile) {
   if (fullTile) closeFull(true);
   fullTile = tile;
   tile.el.classList.add('full');
+  if (tile.onDemand) tile.start();                  // "On tap" cameras stream only while full-screen
   history.pushState({ full: true }, '');           // so the Android back button returns to the grid
   resetFullTimer();
 }
 
-function closeFull(fromSwitch = false) {
-  if (!fullTile) return;
-  fullTile.toggleAudio(true);                       // mute again in the grid
-  fullTile.el.classList.remove('full');
+function leaveFull() {
+  const tile = fullTile;
+  if (!tile) return;
   fullTile = null;
   clearTimeout(fullTimer);
+  tile.toggleAudio(true);                           // mute again in the grid
+  tile.el.classList.remove('full');
+  if (tile.onDemand) tile.stop();
+}
+
+function closeFull(fromSwitch = false) {
+  if (!fullTile) return;
+  leaveFull();
   if (!fromSwitch && history.state && history.state.full) history.back();
 }
 
@@ -735,7 +791,7 @@ function resetFullTimer() {
   fullTimer = setTimeout(() => closeFull(), FULL_TIMEOUT_MS);
 }
 
-window.addEventListener('popstate', () => { if (fullTile) { fullTile.toggleAudio(true); fullTile.el.classList.remove('full'); fullTile = null; } });
+window.addEventListener('popstate', leaveFull);
 document.addEventListener('pointerdown', () => fullTile && resetFullTimer());
 
 // ------------------------------------------------------------------ wall
@@ -756,17 +812,37 @@ async function startWall() {
     if (!cams.length) throw new Error('No cameras were shared with this app. Reconnect and make sure every camera is switched on in the Google permission screen.');
   }
 
-  const n = cams.length;
-  grid.style.setProperty('--cols', n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4);
-  tiles = cams.map(c => new CameraTile(c));
-  tiles.forEach(t => grid.appendChild(t.el));
-  toast(n + ' camera' + (n === 1 ? '' : 's'), 2000);
+  // Remember the camera list so the settings screen can offer a mode for each camera.
+  store.set(STORE_SUFFIX('camList'), JSON.stringify(cams.map(c => ({ name: c.name, label: c.label }))));
+  const shown = cams.filter(c => cameraMode(c.name) !== 'hidden');
+  if (!shown.length) throw new Error('All cameras are set to Hidden. Choose "Always on" or "On tap" for at least one camera below.');
 
-  for (const t of tiles) { t.start(); await sleep(START_STAGGER_MS); }
+  const n = shown.length;
+  grid.style.setProperty('--cols', n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4);
+  tiles = shown.map(c => new CameraTile(c, cameraMode(c.name)));
+  tiles.forEach(t => grid.appendChild(t.el));
+  const live = tiles.filter(t => !t.onDemand).length;
+  toast(live + ' camera' + (live === 1 ? '' : 's') + ' live' + (live < n ? ', ' + (n - live) + ' on tap' : ''), 2500);
+
+  for (const t of tiles) {
+    if (t.onDemand) { t.setStatus(TAP_TEXT); continue; }
+    t.start(); await sleep(START_STAGGER_MS);
+  }
 }
 
 function pauseAll()  { tiles.forEach(t => t.stop()); }
-async function resumeAll() { for (const t of tiles) { if (!t.running) { t.start(); await sleep(START_STAGGER_MS); } } }
+async function resumeAll() {
+  for (const t of tiles) {
+    if (t.running || (t.onDemand && t !== fullTile)) continue;
+    t.start(); await sleep(START_STAGGER_MS);
+  }
+}
+
+// Per-camera display mode: 'live' (always on), 'tap' (stream only while full-screen) or 'hidden'.
+const TAP_TEXT = '▶  Tap to view live';
+const STORE_SUFFIX = k => k + (DEMO ? '.demo' : '');
+const cameraModes = () => { try { return JSON.parse(store.get(STORE_SUFFIX('camModes')) || '{}'); } catch (e) { return {}; } };
+const cameraMode = name => cameraModes()[name] || 'live';
 
 setInterval(() => tiles.forEach(t => { t.checkHealth(); t.updateDiag(); }), HEALTH_CHECK_MS);
 
@@ -803,9 +879,34 @@ function showSetup(show = true, msg = '') {
   const connected = !!store.get('refreshToken');
   $('auth-state').innerHTML = connected ? '<span class="ok">✓ Google account connected.</span>' : 'Not connected yet.';
   $('btn-connect').textContent = connected ? 'Reconnect Google account' : 'Connect Google account';
-  $('btn-done').hidden = !connected;
+  $('btn-done').hidden = !connected && !DEMO;
   $('f-debug').checked = store.get('debug') === '1';
+  renderCameraList();
   showSetupMsg(msg);
+}
+
+function renderCameraList() {
+  const list = $('cam-list');
+  let cams = [];
+  try { cams = JSON.parse(store.get(STORE_SUFFIX('camList')) || '[]'); } catch (e) { /* none yet */ }
+  list.innerHTML = '';
+  if (!cams.length) { list.innerHTML = '<p class="muted">Your cameras will appear here after the first connection.</p>'; return; }
+  for (const c of cams) {
+    const row = document.createElement('div');
+    row.className = 'cam-row';
+    const name = document.createElement('span');
+    name.textContent = c.label;
+    const sel = document.createElement('select');
+    sel.innerHTML = '<option value="live">Always on</option><option value="tap">On tap</option><option value="hidden">Hidden</option>';
+    sel.value = cameraMode(c.name);
+    sel.onchange = () => {
+      const modes = cameraModes();
+      modes[c.name] = sel.value;
+      store.set(STORE_SUFFIX('camModes'), JSON.stringify(modes));
+    };
+    row.append(name, sel);
+    list.appendChild(row);
+  }
 }
 
 function authFailed(err) {
