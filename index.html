@@ -23,12 +23,18 @@
     grid-auto-rows: 1fr;
   }
   .tile { position: relative; background: #111; overflow: hidden; cursor: pointer; }
-  /* Two video layers per tile: the live one, and a replacement stream warming up underneath. */
+  /* Two video layers per tile: the live one, and a replacement stream warming up underneath it.
+     The replacement stays fully visible (just covered), because some browsers skip decoding
+     video that is hidden. New videos are inserted first, so the current one paints on top. */
   .tile video {
     position: absolute; inset: 0; width: 100%; height: 100%;
     object-fit: contain; background: #000; display: block;
   }
-  .tile video.pending { opacity: 0; }
+  .tile .diag {
+    position: absolute; left: 8px; top: 8px; padding: 2px 6px; border-radius: 4px;
+    background: rgba(0,0,0,.65); color: #9f9; font: 11px/1.35 ui-monospace, monospace;
+    white-space: pre; pointer-events: none;
+  }
   .tile .label {
     position: absolute; left: 10px; bottom: 8px; padding: 3px 10px; border-radius: 6px;
     background: rgba(0,0,0,.55); font-size: 15px; font-weight: 500; pointer-events: none;
@@ -123,6 +129,9 @@
     <label>Redirect URI (add this exact value to your OAuth client in Google Cloud)</label>
     <code id="redirect"></code>
 
+    <label class="check"><input type="checkbox" id="f-debug" style="width:auto;margin-right:8px">
+      Show diagnostics on each camera (for troubleshooting)</label>
+
     <p id="auth-state"></p>
     <div class="msg" id="setup-msg"></div>
 
@@ -166,6 +175,7 @@ const store = {
 const $ = id => document.getElementById(id);
 const grid = $('grid');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const diagnostics = () => params.has('debug') || store.get('debug') === '1';
 
 function toast(text, ms = 4000) {
   const t = $('toast');
@@ -228,6 +238,12 @@ function commandWaitMs() {
   let wait = Math.max(0, cooldownUntil - now);
   if (cmdTimes.length >= CMD_PER_MINUTE) wait = Math.max(wait, cmdTimes[0] + 60_000 - now);
   return wait;
+}
+
+function commandWaitInfo() {
+  const now = Date.now();
+  const n = commandLog.filter(t => now - t < 60_000).length;
+  return n + '/' + CMD_PER_MINUTE + (cooldownUntil > now ? '  RATE LIMITED ' + Math.round((cooldownUntil - now) / 1000) + 's' : '');
 }
 
 const isRateLimit = e => e.status === 429 || /rate.?limit|RESOURCE_EXHAUSTED|quota/i.test(e.message);
@@ -397,23 +413,27 @@ class StreamSession {
     throw new Error('No picture from camera');
   }
 
-  // Counts every sign that video is arriving: frames painted by the <video> element, frames the
-  // decoder reports, and video bytes received. Several signals are combined so that one missing
-  // statistic on a particular device can't make a working stream look frozen.
+  // Counts video frames that are actually viewable: frames the decoder produced plus frames the
+  // <video> element painted. (Frames merely *received* are deliberately not counted — a new stream
+  // can receive frames for a while before it gets a full picture, and would look black meanwhile.)
   async progress() {
-    let frames = this.painted || 0, bytes = 0;
-    if (DEMO) frames += this.demoFrames || 0;
+    const p = { painted: this.painted || 0, decoded: 0, received: 0, bytes: 0 };
+    if (DEMO) p.decoded = this.demoFrames || 0;
     if (this.pc) {
       try {
         (await this.pc.getStats()).forEach(s => {
           if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
-            frames += (s.framesDecoded || 0) + (s.framesReceived || 0);
-            bytes += s.bytesReceived || 0;
+            p.decoded += s.framesDecoded || 0;
+            p.received += s.framesReceived || 0;
+            p.bytes += s.bytesReceived || 0;
           }
         });
       } catch (e) { /* connection closing */ }
     }
-    return { frames, total: frames + bytes };
+    p.frames = p.painted + p.decoded;
+    p.total = p.frames;
+    this.lastProgress = p;
+    return p;
   }
 
   countPaintedFrames() {
@@ -449,14 +469,14 @@ class StreamSession {
   // In the console, nestWall.tiles()[0].session.demoFreeze = true simulates a camera that stops sending video.
   async openDemo() {
     await command(this.cam.name, 'GenerateWebRtcStream', {});   // goes through the same pacing as real use
+    // nestWall.demoBlackNext = N: the next N new streams never deliver a picture.
+    if (debug.demoBlackNext > 0) { debug.demoBlackNext--; this.demoFreeze = true; }
     await sleep(400 + Math.random() * 800);
     const n = ++demoSessionCount;
     const c = document.createElement('canvas'); c.width = 640; c.height = 360;
     const g = c.getContext('2d');
     const hue = (this.cam.label.length * 47) % 360;
-    let raf;
     const draw = () => {
-      raf = requestAnimationFrame(draw);
       if (this.demoFreeze) return;
       const t = Date.now() / 1000;
       g.fillStyle = `hsl(${hue},35%,22%)`; g.fillRect(0, 0, 640, 360);
@@ -467,8 +487,9 @@ class StreamSession {
       this.demoFrames = (this.demoFrames || 0) + 1;
     };
     draw();
+    const timer = setInterval(draw, 66);   // ~15 fps
     this.video.srcObject = c.captureStream(15);
-    this.demoStop = () => cancelAnimationFrame(raf);
+    this.demoStop = () => clearInterval(timer);
     this.id = 'demo-' + n;
     this.expiresAt = Date.now() + 60_000;
     await this.waitForFirstFrames();
@@ -502,6 +523,13 @@ class CameraTile {
                    '<button class="back">‹ All cameras</button><button class="audio" title="Sound">🔇</button>';
     this.statusEl = el.querySelector('.status');
     el.querySelector('.label').textContent = cam.label;
+    this.lastError = '';
+    this.streamCount = 0;
+    if (diagnostics()) {
+      this.diagEl = document.createElement('div');
+      this.diagEl.className = 'diag';
+      el.appendChild(this.diagEl);
+    }
 
     el.addEventListener('click', e => {
       if (e.target.closest('.audio')) { this.toggleAudio(); return; }
@@ -555,7 +583,10 @@ class CameraTile {
       this.pending = null;
       s.video.muted = this.muted;
       s.video.classList.remove('pending');
-      if (old) old.close();             // removes the old <video>, leaving the new one on screen
+      this.streamCount++;
+      s.openedAt = Date.now();
+      if (old) old.close(true);         // removes the old <video>, leaving the new one on screen;
+                                        // also ends it at Google if the request budget allows
       this.failures = 0;
       this.setLive(true);
       const renewIn = Math.max(30_000, s.expiresAt - Date.now() - RENEW_BEFORE_MS);
@@ -566,6 +597,7 @@ class CameraTile {
       if (!this.running || e.message === 'cancelled') return;
       if (e instanceof AuthError) { authFailed(e); return; }
       console.warn(this.cam.label, 'stream failed:', e.message);
+      this.lastError = new Date().toLocaleTimeString() + ' ' + e.message;
       this.failures++;
       let delay, message;
       if (e.rateLimited) {
@@ -602,6 +634,20 @@ class CameraTile {
     } finally {
       this.checking = false;
     }
+  }
+
+  // Diagnostics overlay (Settings → "Show diagnostics"): what each camera's stream is doing.
+  updateDiag() {
+    if (!this.diagEl) return;
+    const s = this.session, p = (s && s.lastProgress) || {};
+    const secs = ms => Math.round(ms / 1000) + 's';
+    const lines = [
+      'stream #' + this.streamCount + (s ? '  age ' + secs(Date.now() - s.openedAt) + '  expires in ' + secs(s.expiresAt - Date.now()) : '  none'),
+      'decoded ' + (p.decoded || 0) + '  painted ' + (p.painted || 0) + '  recv ' + (p.received || 0) + '  ' + Math.round((p.bytes || 0) / 1024) + 'KB',
+      'last frame ' + (s ? secs(Date.now() - s.lastFrameAt) + ' ago' : '-') + (s && s.stale ? '  STALE' : '') + (this.pending ? '  renewing…' : ''),
+      'requests/min ' + commandWaitInfo() + (this.lastError ? '\nlast error ' + this.lastError : ''),
+    ];
+    this.diagEl.textContent = lines.join('\n');
   }
 
   stop() {
@@ -672,7 +718,7 @@ async function startWall() {
 function pauseAll()  { tiles.forEach(t => t.stop()); }
 async function resumeAll() { for (const t of tiles) { if (!t.running) { t.start(); await sleep(START_STAGGER_MS); } } }
 
-setInterval(() => tiles.forEach(t => t.checkHealth()), HEALTH_CHECK_MS);
+setInterval(() => tiles.forEach(t => { t.checkHealth(); t.updateDiag(); }), HEALTH_CHECK_MS);
 
 // Stop streaming while the screen is off / app is in the background; resume when visible.
 document.addEventListener('visibilitychange', () => {
@@ -708,6 +754,7 @@ function showSetup(show = true, msg = '') {
   $('auth-state').innerHTML = connected ? '<span class="ok">✓ Google account connected.</span>' : 'Not connected yet.';
   $('btn-connect').textContent = connected ? 'Reconnect Google account' : 'Connect Google account';
   $('btn-done').hidden = !connected;
+  $('f-debug').checked = store.get('debug') === '1';
   showSetupMsg(msg);
 }
 
@@ -718,6 +765,7 @@ function authFailed(err) {
 }
 
 $('btn-connect').onclick = startAuth;
+$('f-debug').onchange = e => store.set('debug', e.target.checked ? '1' : '');
 $('btn-done').onclick = () => run();
 $('btn-reset').onclick = () => {
   if (!confirm('Remove all saved settings and the Google sign-in from this device?')) return;
